@@ -95,6 +95,15 @@ subroutine soca_balance_setup(self, f_conf, traj, geom)
   integer :: i, j, k, nl, idx
   real(kind=kind_real), allocatable :: jac(:), coef_mld, coef_layers
 
+  ! SFS10: optional depth taper of the steric Jacobian (ksshts.taper top/bottom depth)
+  logical :: depth_taper
+  real(kind=kind_real) :: ztop, zbot, zk, coef_depth
+  ! SFS10 (v10b): optional latitude dependence: (ztop,zbot) at |lat|<=lat_in, (ztop_hl,zbot_hl) at
+  ! |lat|>=lat_out, linear in |lat| in between
+  logical :: lat_taper
+  real(kind=kind_real) :: ztop_hl, zbot_hl, lat_in, lat_out, alat, wlat, ztop_ij, zbot_ij
+  real(kind=kind_real), parameter :: pi_sfs10 = 3.14159265358979323846_kind_real
+
   type(atlas_field) :: tocn, socn, hocn, cice, mld, layer_depth
   real(kind=kind_real), pointer :: data_tocn(:,:), data_socn(:,:), data_hocn(:,:)
   real(kind=kind_real), pointer :: data_cice(:,:) => null(), data_mld(:,:), data_layer_depth(:,:)
@@ -183,7 +192,41 @@ subroutine soca_balance_setup(self, f_conf, traj, geom)
 
   ! Get configuration for Ksshts
   self%ksshts%nlayers = -999   ! No filtering by default
-  if ( f_conf%has("ksshts") ) call f_conf%get_or_die("ksshts.nlayers", self%ksshts%nlayers)
+  ! SFS10: nlayers optional; optional depth taper w(z) applied to kssht and ksshs:
+  !   w = 1 for z <= ztop, 0.5*(1+cos(pi*(z-ztop)/(zbot-ztop))) for ztop < z < zbot, 0 for z >= zbot
+  !   (z = mid-layer depth of the trajectory). Without the taper keys the Jacobian is stock.
+  if ( f_conf%has("ksshts.nlayers") ) call f_conf%get_or_die("ksshts.nlayers", self%ksshts%nlayers)
+  depth_taper = .false.
+  ztop = 0.0_kind_real
+  zbot = 0.0_kind_real
+  if ( f_conf%has("ksshts.taper top depth") ) then
+    call f_conf%get_or_die("ksshts.taper top depth", ztop)
+    call f_conf%get_or_die("ksshts.taper bottom depth", zbot)
+    if ( zbot <= ztop ) call abor1_ftn("soca_balance_setup: ksshts taper bottom depth must be > top depth")
+    depth_taper = .true.
+  end if
+  lat_taper = .false.
+  ztop_hl = ztop; zbot_hl = zbot; lat_in = 0.0_kind_real; lat_out = 0.0_kind_real
+  if ( depth_taper .and. f_conf%has("ksshts.taper top depth high lat") ) then
+    call f_conf%get_or_die("ksshts.taper top depth high lat", ztop_hl)
+    call f_conf%get_or_die("ksshts.taper bottom depth high lat", zbot_hl)
+    call f_conf%get_or_die("ksshts.taper lat inner", lat_in)
+    call f_conf%get_or_die("ksshts.taper lat outer", lat_out)
+    if ( zbot_hl <= ztop_hl ) call abor1_ftn("soca_balance_setup: ksshts high-lat taper bottom must be > top")
+    if ( lat_out <= lat_in ) call abor1_ftn("soca_balance_setup: ksshts taper lat outer must be > lat inner")
+    lat_taper = .true.
+  end if
+  if ( geom%f_comm%rank() == 0 ) then
+    if ( depth_taper ) then
+      write(*,'(A,F8.1,A,F8.1,A)') ' SFS10 BalanceSOCA: steric Jacobian depth taper ON, w=1 above ', &
+        ztop, ' m, cosine to 0 at ', zbot, ' m'
+      if ( lat_taper ) write(*,'(A,F8.1,A,F8.1,A,F6.1,A,F6.1,A)') &
+        ' SFS10 BalanceSOCA: high-lat taper w=1 above ', ztop_hl, ' m, 0 at ', zbot_hl, &
+        ' m for |lat|>=', lat_out, ', linear in |lat| from ', lat_in, ''
+    else
+      write(*,'(A)') ' SFS10 BalanceSOCA: steric Jacobian depth taper OFF (stock)'
+    end if
+  end if
 
   ! Compute Jacobian of Ksshts
   allocate(self%ksshts%kssht, mold=self%kst%jacobian)
@@ -195,13 +238,29 @@ subroutine soca_balance_setup(self, f_conf, traj, geom)
     do j = jsc, jec
       if (geom%mask2d(i,j) == 0.0) cycle
       idx = geom%atlas_ij2idx(i,j)
+      ztop_ij = ztop; zbot_ij = zbot
+      if ( lat_taper ) then
+        alat = abs(geom%lat(i,j))
+        wlat = min(1.0_kind_real, max(0.0_kind_real, (alat - lat_in)/(lat_out - lat_in)))
+        ztop_ij = ztop + wlat*(ztop_hl - ztop)
+        zbot_ij = zbot + wlat*(zbot_hl - zbot)
+      end if
       do k = 1, nl
         call soca_steric_jacobian (jac, &
           data_tocn(k, idx), data_socn(k, idx), data_layer_depth(k, idx), &
           data_hocn(k,idx), geom%lon(i,j), geom%lat(i,j))
         coef_layers = soca_tanh_filt(real(k, kind=kind_real), real(self%ksshts%nlayers, kind=kind_real))
-        self%ksshts%kssht(i,j,k) = jac(1)*coef_layers
-        self%ksshts%ksshs(i,j,k) = jac(2)*coef_layers
+        coef_depth = 1.0_kind_real
+        if ( depth_taper ) then
+          zk = data_layer_depth(k, idx)
+          if ( zk >= zbot_ij ) then
+            coef_depth = 0.0_kind_real
+          else if ( zk > ztop_ij ) then
+            coef_depth = 0.5_kind_real*(1.0_kind_real + cos(pi_sfs10*(zk - ztop_ij)/(zbot_ij - ztop_ij)))
+          end if
+        end if
+        self%ksshts%kssht(i,j,k) = jac(1)*coef_layers*coef_depth
+        self%ksshts%ksshs(i,j,k) = jac(2)*coef_layers*coef_depth
      end do
     end do
   end do
